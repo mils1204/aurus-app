@@ -20,8 +20,8 @@ android {
         applicationId = "com.aurus.poker"
         minSdk = 26
         targetSdk = 37
-        versionCode = 3          // subir en cada APK nueva (y "apk.version" en config.json)
-        versionName = "3.0"
+        versionCode = 4          // subir en cada APK nueva (y "apk.version" en config.json)
+        versionName = "4.0"
     }
 
     signingConfigs {
@@ -38,11 +38,15 @@ android {
     buildTypes {
         release {
             signingConfig = signingConfigs.getByName("aurus")
+            buildConfigField("String", "DEV_SERVER", "\"\"")
         }
         debug {
             signingConfig = signingConfigs.getByName("aurus")
+            /* versión de prueba: usa el servidor de la PC (adb reverse tcp:8093 tcp:8093) */
+            buildConfigField("String", "DEV_SERVER", "\"http://localhost:8093/poker/\"")
         }
     }
+    buildFeatures { buildConfig = true }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11

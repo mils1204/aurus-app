@@ -7,3 +7,4 @@ android/build.log
 *.jks
 keystore.properties
 exe/*.exe
+android/app/src/main/assets/www/

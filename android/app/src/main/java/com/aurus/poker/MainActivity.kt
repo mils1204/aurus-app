@@ -3,6 +3,9 @@ package com.aurus.poker
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.PackageInstaller
@@ -15,6 +18,9 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.Settings
 import android.view.Gravity
 import android.view.View
@@ -27,11 +33,13 @@ import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
@@ -49,9 +57,15 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * AURUS Póker para Android.
+ * - v4: portada propia (imagen + "Actualizando… %"), el juego va GUARDADO DENTRO de la app (assets/www) y al abrir baja
+ *   solo los archivos que cambiaron en el servidor (/api/app-files); las páginas se sirven desde el celular con la misma
+ *   dirección del servidor (las cuentas y el inicio de sesión siguen igual). Vibración y aviso "¡Te toca!" con la app cerrada.
  * - Lee la dirección del servidor de config.json en GitHub (si falla, usa la última guardada): al cambiar
  *   de dominio solo se edita ese archivo y nadie reinstala.
  * - Solo abre páginas del servidor AURUS; los demás enlaces van al navegador.
@@ -75,7 +89,14 @@ class MainActivity : Activity() {
     }
 
     private lateinit var web: WebView
-    private lateinit var cover: TextView
+    private lateinit var cover: FrameLayout
+    private lateinit var coverTxt: TextView
+    private lateinit var coverBar: ProgressBar
+    @Volatile private var foreground = false
+    @Volatile private var local: Map<String, () -> java.io.InputStream> = emptyMap()
+    @Volatile private var serverOrigin = ""
+    private var shownAt = 0L
+    @Volatile private var restored = false
     private var allowHosts = mutableSetOf<String>()
     @Volatile private var pageAllowed = false
     private var fileCallback: ValueCallback<Array<Uri>>? = null
@@ -98,11 +119,7 @@ class MainActivity : Activity() {
         root.setBackgroundColor(Color.BLACK)
         web = WebView(this)
         web.setBackgroundColor(Color.BLACK)
-        cover = TextView(this).apply {
-            text = "AURUS Póker\n\nCargando…"
-            setTextColor(Color.rgb(212, 175, 55)); textSize = 22f; gravity = Gravity.CENTER
-            setBackgroundColor(Color.BLACK)
-        }
+        cover = buildCover()
         root.addView(web, FrameLayout.LayoutParams(-1, -1))
         root.addView(cover, FrameLayout.LayoutParams(-1, -1))
         root.addView(buildUpdateBar(), FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
@@ -121,6 +138,8 @@ class MainActivity : Activity() {
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
 
+        /* la página sigue viva con la app minimizada (si no, Android congela la mesa y no llega el "¡Te toca!") */
+        web.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
         web.addJavascriptInterface(Bridge(), "AurusApp")
         web.webViewClient = Client()
         web.webChromeClient = Chrome()
@@ -129,7 +148,10 @@ class MainActivity : Activity() {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(0) { goBack() }
         }
 
-        if (savedInstanceState != null) web.restoreState(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED)
+            requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 5)
+        shownAt = System.currentTimeMillis()
+        if (savedInstanceState != null) restored = web.restoreState(savedInstanceState) != null
         Thread { start() }.start()
     }
 
@@ -137,7 +159,8 @@ class MainActivity : Activity() {
     private fun start() {
         val prefs = getSharedPreferences("aurus", MODE_PRIVATE)
         var cfg: JSONObject? = null
-        try {
+        if (BuildConfig.DEV_SERVER.isNotEmpty()) cfg = JSONObject().put("server", BuildConfig.DEV_SERVER)   /* prueba con el servidor de la PC */
+        else try {
             val c = URL(CONFIG_URL + "?t=" + System.currentTimeMillis()).openConnection() as HttpURLConnection
             c.connectTimeout = 6000; c.readTimeout = 6000
             c.setRequestProperty("User-Agent", appTag())
@@ -151,7 +174,7 @@ class MainActivity : Activity() {
         if (cfg == null) cfg = try { JSONObject(prefs.getString("config", "{}")!!) } catch (_: Exception) { JSONObject() }
 
         var server = cfg!!.optString("server")
-        if (!server.startsWith("https://")) server = DEFAULT_SERVER
+        if (!server.startsWith("https://") && BuildConfig.DEV_SERVER.isEmpty()) server = DEFAULT_SERVER
         val hosts = mutableSetOf(Uri.parse(server).host ?: "")
         cfg.optJSONArray("allow")?.let { a -> for (i in 0 until a.length()) hosts.add(a.optString(i)) }
         hosts.remove("")
@@ -161,11 +184,204 @@ class MainActivity : Activity() {
         val newUrl = apk?.optString("url") ?: ""
         val note = apk?.optString("note") ?: ""
 
+        val su = Uri.parse(server)
+        serverOrigin = su.scheme + "://" + su.host + (if (su.port > 0) ":" + su.port else "")
+        if (!restored) syncGame()   /* (web.url solo se puede leer en el hilo principal) */
+        val wait = 900 - (System.currentTimeMillis() - shownAt)   /* la portada se ve al menos un momento */
+        if (wait > 0) Thread.sleep(wait)
+
         runOnUiThread {
             allowHosts = hosts
-            if (web.url == null) web.loadUrl(server)
+            if (web.url == null) { coverTxt.text = "Entrando…"; coverBar.progress = 1000; web.loadUrl(server) }
             if (newVer > myVersion() && newUrl.startsWith("https://")) startUpdate(newUrl)
         }
+    }
+
+    /* ---------- portada: imagen + "Actualizando… %" sobre el paño + versión abajo ---------- */
+    private fun buildCover(): FrameLayout {
+        val gold = Color.rgb(243, 220, 146)
+        val f = FrameLayout(this).apply { setBackgroundColor(Color.BLACK); isClickable = true }
+        f.addView(ImageView(this).apply { setImageResource(R.drawable.portada); scaleType = ImageView.ScaleType.CENTER_CROP }, FrameLayout.LayoutParams(-1, -1))
+        val w = resources.displayMetrics.widthPixels
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL }
+        coverTxt = TextView(this).apply {
+            text = "Buscando novedades…"; setTextColor(gold); gravity = Gravity.CENTER
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, w * 0.042f); letterSpacing = 0.04f
+            typeface = android.graphics.Typeface.create(android.graphics.Typeface.SERIF, android.graphics.Typeface.NORMAL)
+            setShadowLayer(dp(4).toFloat(), 0f, dp(1).toFloat(), Color.BLACK)
+        }
+        val bh = maxOf(dp(9), (w * 0.034f).toInt())
+        val track = GradientDrawable().apply { setColor(Color.argb(160, 0, 0, 0)); cornerRadius = bh / 2f; setStroke(maxOf(2, bh / 10), Color.rgb(138, 109, 34)) }
+        val fill = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(Color.rgb(169, 122, 28), Color.rgb(251, 231, 161))).apply { cornerRadius = bh / 2f }
+        val layers = LayerDrawable(arrayOf(track, ClipDrawable(fill, Gravity.START, ClipDrawable.HORIZONTAL)))
+        layers.setId(0, android.R.id.background); layers.setId(1, android.R.id.progress)
+        coverBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 1000; progress = 0; progressDrawable = layers }
+        col.addView(coverTxt, LinearLayout.LayoutParams(-2, -2))
+        col.addView(coverBar, LinearLayout.LayoutParams((w * 0.74f).toInt(), bh).apply { topMargin = (w * 0.022f).toInt() })
+        val h = resources.displayMetrics.heightPixels
+        f.addView(col, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply { topMargin = (h * 0.825f).toInt() })
+        val ver = TextView(this).apply {
+            text = "v" + (try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Exception) { "" })
+            setTextColor(Color.argb(180, 232, 198, 106)); setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, w * 0.026f); gravity = Gravity.CENTER
+        }
+        f.addView(ver, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply { bottomMargin = (h * 0.018f).toInt() })
+        return f
+    }
+
+    private fun coverProgress(text: String, pct: Int) = runOnUiThread { coverTxt.text = text; coverBar.progress = pct * 10 }
+
+    /* ---------- juego guardado en el celular: baja solo lo que cambió ---------- */
+    private fun readAll(c: HttpURLConnection): ByteArray = c.inputStream.use { it.readBytes() }
+    private fun hash20(b: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(b).joinToString("") { "%02x".format(it) }.substring(0, 20)
+
+    private fun syncGame() {
+        val dir = File(filesDir, "www")
+        val idxFile = File(dir, "index.json")
+        val bundled = mutableMapOf<String, String>()
+        try {
+            val j = JSONObject(assets.open("www/files.json").bufferedReader().readText()).getJSONObject("files")
+            for (k in j.keys()) bundled[k] = j.getJSONArray(k).getString(0)
+        } catch (_: Exception) { }
+        val have = mutableMapOf<String, String>()   /* bajados antes: ruta → huella */
+        try { val j = JSONObject(idxFile.readText()); for (k in j.keys()) have[k] = j.getString(k) } catch (_: Exception) { }
+
+        val remote = try {
+            val c = URL("$serverOrigin/api/app-files").openConnection() as HttpURLConnection
+            c.connectTimeout = 6000; c.readTimeout = 8000; c.setRequestProperty("User-Agent", appTag())
+            val ok = c.responseCode == 200
+            val txt = if (ok) String(readAll(c)) else ""
+            c.disconnect()
+            if (ok) JSONObject(txt).getJSONObject("files") else null
+        } catch (_: Exception) { null }
+        if (remote == null) { local = emptyMap(); return }   /* servidor viejo o sin red: todo por internet, como antes */
+
+        val need = mutableListOf<Pair<String, String>>(); var total = 0L
+        for (k in remote.keys()) {
+            val a = remote.getJSONArray(k); val hsh = a.getString(0)
+            if (have[k] != hsh && bundled[k] != hsh) { need.add(k to hsh); total += a.optLong(1) }
+        }
+        if (need.isNotEmpty()) {
+            coverProgress("Actualizando… 0%", 0)
+            val done = AtomicLong(0); val pool = Executors.newFixedThreadPool(4)
+            for ((k, hsh) in need) pool.execute {
+                try {
+                    val c = URL(serverOrigin + k.split('/').joinToString("/") { Uri.encode(it) }).openConnection() as HttpURLConnection
+                    c.connectTimeout = 8000; c.readTimeout = 15000; c.setRequestProperty("User-Agent", appTag())
+                    if (c.responseCode == 200) {
+                        val b = readAll(c)
+                        if (hash20(b) == hsh) {
+                            val out = File(dir, k.trimStart('/')); out.parentFile?.mkdirs()
+                            val tmp = File(out.path + ".tmp"); tmp.writeBytes(b); tmp.renameTo(out)
+                            synchronized(have) { have[k] = hsh }
+                        }
+                        val d = done.addAndGet(b.size.toLong())
+                        val pct = if (total > 0) minOf(100, (d * 100 / total).toInt()) else 100
+                        coverProgress("Actualizando… $pct%", pct)
+                    }
+                    c.disconnect()
+                } catch (_: Exception) { }
+            }
+            pool.shutdown(); pool.awaitTermination(3, TimeUnit.MINUTES)
+        }
+        /* lo bajado que ya no existe en el servidor se borra */
+        for (k in have.keys.toList()) if (!remote.has(k)) { have.remove(k); File(dir, k.trimStart('/')).delete() }
+        try { dir.mkdirs(); idxFile.writeText(JSONObject(have as Map<*, *>).toString()) } catch (_: Exception) { }
+
+        val m = mutableMapOf<String, () -> java.io.InputStream>()
+        for (k in remote.keys()) {
+            val hsh = remote.getJSONArray(k).getString(0)
+            if (have[k] == hsh) { val f = File(dir, k.trimStart('/')); m[k] = { f.inputStream() } }
+            else if (bundled[k] == hsh) { val a = "www$k"; m[k] = { assets.open(a) } }
+        }
+        local = m
+        coverProgress("Actualizando… 100%", 100)
+    }
+
+    private val MIMES = mapOf("html" to "text/html", "js" to "text/javascript", "css" to "text/css", "json" to "application/json",
+        "webp" to "image/webp", "jpg" to "image/jpeg", "jpeg" to "image/jpeg", "png" to "image/png", "gif" to "image/gif",
+        "svg" to "image/svg+xml", "mp3" to "audio/mpeg", "m4a" to "audio/mp4")
+
+    private fun localResponse(req: WebResourceRequest): WebResourceResponse? {
+        if (req.method != "GET" || local.isEmpty()) return null
+        val u = req.url
+        if (u.scheme + "://" + u.host + (if (u.port > 0) ":" + u.port else "") != serverOrigin) return null
+        var p = u.path ?: return null
+        if (p.endsWith("/")) p += "index.html"
+        if (p == "/poker") p = "/poker/index.html"
+        val open = local[p] ?: return null
+        return try {
+            val ext = p.substringAfterLast('.', "").lowercase()
+            val mime = MIMES[ext] ?: "application/octet-stream"
+            val text = mime.startsWith("text/") || ext == "json" || ext == "svg"
+            WebResourceResponse(mime, if (text) "utf-8" else null, 200, "OK", mapOf("Cache-Control" to "no-cache"), open())
+        } catch (_: Exception) { null }
+    }
+
+    /* ---------- vibración y aviso "¡Te toca!" ---------- */
+    private val NATIVE_JS = "(function(){if(window.__aurusNat)return;window.__aurusNat=1;try{Object.defineProperty(navigator,'vibrate',{configurable:true,value:function(p){try{AurusApp.vibrate(JSON.stringify(p))}catch(e){}return true}})}catch(e){}})()"
+
+    private fun doVibrate(pattern: String) {
+        try {
+            val v: Vibrator = if (Build.VERSION.SDK_INT >= 31) (getSystemService(VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
+                else @Suppress("DEPRECATION") (getSystemService(VIBRATOR_SERVICE) as Vibrator)
+            val t = pattern.trim()
+            if (t.startsWith("[")) {
+                val a = org.json.JSONArray(t); val arr = LongArray(a.length() + 1) { if (it == 0) 0L else a.optLong(it - 1) }
+                if (arr.size > 1) v.vibrate(VibrationEffect.createWaveform(arr, -1))
+            } else {
+                val ms = t.toLongOrNull() ?: 0L
+                if (ms > 0) v.vibrate(VibrationEffect.createOneShot(minOf(ms, 2000L), VibrationEffect.DEFAULT_AMPLITUDE))
+                else v.cancel()
+            }
+        } catch (_: Exception) { }
+    }
+
+    /* minimizada en una mesa: pregunta al servidor cada 3 s si te toca (/api/my-turn) y avisa una vez por turno */
+    @Volatile private var watchGen = 0
+    @Volatile private var lastTurn = ""   /* un solo aviso por turno, aunque haya dos vigilantes */
+    private fun turnWatch() {
+        val gen = ++watchGen
+        val origin = serverOrigin
+        Thread {
+            val until = System.currentTimeMillis() + 30 * 60 * 1000L
+            while (gen == watchGen && !foreground && System.currentTimeMillis() < until) {
+                try {
+                    val c = URL("$origin/api/my-turn").openConnection() as HttpURLConnection
+                    c.connectTimeout = 5000; c.readTimeout = 5000
+                    c.setRequestProperty("User-Agent", appTag())
+                    CookieManager.getInstance().getCookie(origin)?.let { c.setRequestProperty("Cookie", it) }
+                    if (c.responseCode == 200) {
+                        val turn = JSONObject(String(readAll(c))).optJSONObject("turn")
+                        val key = turn?.let { it.optString("table") + "/" + it.optInt("hand") + "/" + it.optInt("street") } ?: ""
+                        if (key.isNotEmpty() && key != lastTurn && gen == watchGen && !foreground) {
+                            trace("turno $key")
+                            doVibrate("[150,100,150]")
+                            notifyUser("¡Te toca!", "Es tu turno" + (turn!!.optString("table").let { if (it.isNotEmpty()) " en $it" else "" }) + " · AURUS Póker")
+                        }
+                        lastTurn = key
+                    }
+                    c.disconnect()
+                } catch (_: Exception) { }
+                Thread.sleep(3000)
+            }
+        }.start()
+    }
+
+    private fun trace(t: String) { if (BuildConfig.DEV_SERVER.isNotEmpty()) try { File(filesDir, "trace.txt").appendText(System.currentTimeMillis().toString() + " " + t + "\n") } catch (_: Exception) { } }
+
+    private fun notifyUser(title: String, body: String) {
+        trace("notify $title")
+        try {
+            val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+            nm.createNotificationChannel(NotificationChannel("turno", "Tu turno en la mesa", NotificationManager.IMPORTANCE_HIGH).apply {
+                enableVibration(true); vibrationPattern = longArrayOf(0, 120, 80, 120)
+            })
+            val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            val open = PendingIntent.getActivity(this, 9, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), flags)
+            val n = Notification.Builder(this, "turno").setSmallIcon(R.drawable.ic_notif).setContentTitle(title).setContentText(body)
+                .setAutoCancel(true).setContentIntent(open).setCategory(Notification.CATEGORY_MESSAGE).build()
+            nm.notify(1, n)
+        } catch (e: Exception) { trace("notify error $e") }
     }
 
     /* ---------- barra de actualización (estilo TLBB): baja la APK dentro de la app con su % ---------- */
@@ -312,7 +528,7 @@ class MainActivity : Activity() {
 
     /* ---------- navegación ---------- */
     private fun isAllowed(uri: Uri?): Boolean =
-        uri != null && uri.scheme == "https" && allowHosts.contains(uri.host ?: "")
+        uri != null && (uri.scheme == "https" || BuildConfig.DEV_SERVER.isNotEmpty() && uri.scheme == "http") && allowHosts.contains(uri.host ?: "")
 
     private fun openOutside(url: String) {
         try {
@@ -323,6 +539,7 @@ class MainActivity : Activity() {
     }
 
     inner class Client : WebViewClient() {
+        override fun shouldInterceptRequest(view: WebView, req: WebResourceRequest): WebResourceResponse? = localResponse(req)
         override fun shouldOverrideUrlLoading(view: WebView, req: WebResourceRequest): Boolean {
             if (isAllowed(req.url)) return false
             if (req.isForMainFrame || req.hasGesture()) openOutside(req.url.toString())
@@ -336,14 +553,16 @@ class MainActivity : Activity() {
         }
         override fun onPageFinished(view: WebView, url: String?) {
             loadedOnce = true
-            cover.visibility = View.GONE
+            if (pageAllowed) view.evaluateJavascript(NATIVE_JS, null)
+            if (cover.visibility == View.VISIBLE) cover.animate().alpha(0f).setDuration(250).withEndAction { cover.visibility = View.GONE; cover.alpha = 1f }.start()
         }
         override fun onReceivedError(view: WebView, req: WebResourceRequest, err: WebResourceError) {
             if (!req.isForMainFrame) return
-            cover.text = "AURUS Póker\n\nSin conexión\n\nToca para reintentar"
+            cover.animate().cancel(); cover.alpha = 1f
+            coverTxt.text = "Sin conexión · toca para reintentar"; coverBar.progress = 0
             cover.visibility = View.VISIBLE
             cover.setOnClickListener {
-                cover.text = "AURUS Póker\n\nCargando…"; cover.setOnClickListener(null)
+                coverTxt.text = "Conectando…"; cover.setOnClickListener(null)
                 if (web.url != null) web.reload() else Thread { start() }.start()
             }
         }
@@ -374,6 +593,13 @@ class MainActivity : Activity() {
         @JavascriptInterface fun info(): String = if (pageAllowed) checks().toString() else "{}"
         /** La página lo llama al tocar "Continuar con Google"; responde con window.__aurusGoogle(token) o window.__aurusGoogleErr(texto). */
         @JavascriptInterface fun google() { if (pageAllowed) runOnUiThread { googleSignIn() } }
+        /** navigator.vibrate de la página llega aquí; si la app está en segundo plano, además avisa "¡Te toca!". */
+        @JavascriptInterface fun vibrate(p: String) {
+            trace("vibrate $p fg=$foreground ok=$pageAllowed")
+            if (!pageAllowed) return
+            if (foreground) doVibrate(p)   /* minimizada: avisa turnWatch (Android congela la página) */
+        }
+        @JavascriptInterface fun notify(title: String, body: String) { if (pageAllowed) notifyUser(title.take(80), body.take(200)) }
     }
 
     private fun googleSignIn() {
@@ -487,10 +713,20 @@ class MainActivity : Activity() {
     override fun onBackPressed() { goBack() }
 
     override fun onResume() {
-        super.onResume(); web.onResume()
+        super.onResume(); web.onResume(); foreground = true; watchGen++
+        try { stopService(Intent(this, MesaService::class.java)) } catch (_: Exception) { }
+        try { (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).cancel(1) } catch (_: Exception) { }
         pendingSession?.let { if (Build.VERSION.SDK_INT < 26 || packageManager.canRequestPackageInstalls()) { pendingSession = null; install(it) } }
     }
-    override fun onPause() { CookieManager.getInstance().flush(); web.onPause(); super.onPause() }
+    override fun onPause() {
+        foreground = false; CookieManager.getInstance().flush()
+        /* en una mesa (#club/…/mesa): aviso fijo para que Android no congele la app y llegue el "¡Te toca!" */
+        if (pageAllowed && Regex("#club/[^/]+/[^/]+").containsMatchIn(web.url ?: "")) {
+            try { startForegroundService(Intent(this, MesaService::class.java)) } catch (_: Exception) { }
+            turnWatch()
+        }
+        web.onPause(); super.onPause()
+    }
     override fun onSaveInstanceState(out: Bundle) { super.onSaveInstanceState(out); web.saveState(out) }
-    override fun onDestroy() { web.destroy(); super.onDestroy() }
+    override fun onDestroy() { try { stopService(Intent(this, MesaService::class.java)) } catch (_: Exception) { }; web.destroy(); super.onDestroy() }
 }
