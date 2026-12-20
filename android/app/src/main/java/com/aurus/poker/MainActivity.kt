@@ -86,13 +86,17 @@ class MainActivity : Activity() {
         const val SIGNATURE_SHA256 = "F53D7B5009B231834B4F767E94CA39E35665AA24ED5AB9C9022A13EBBDFD7C13"
         const val FILE_CHOOSER = 41
         const val ACTION_INSTALL = "com.aurus.poker.INSTALL"
+        /* Compartidos por todas las copias de la pantalla: si Android la recrea, la copia vieja deja de vigilar
+           (antes seguía avisando "¡Te toca!" con la app abierta). */
+        @Volatile private var foreground = false
+        @Volatile private var watchGen = 0
+        @Volatile private var lastTurn = ""   /* un solo aviso por turno, aunque haya dos vigilantes */
     }
 
     private lateinit var web: WebView
     private lateinit var cover: FrameLayout
     private lateinit var coverTxt: TextView
     private lateinit var coverBar: ProgressBar
-    @Volatile private var foreground = false
     @Volatile private var local: Map<String, () -> java.io.InputStream> = emptyMap()
     @Volatile private var serverOrigin = ""
     private var shownAt = 0L
@@ -337,8 +341,6 @@ class MainActivity : Activity() {
     }
 
     /* minimizada en una mesa: pregunta al servidor cada 3 s si te toca (/api/my-turn) y avisa una vez por turno */
-    @Volatile private var watchGen = 0
-    @Volatile private var lastTurn = ""   /* un solo aviso por turno, aunque haya dos vigilantes */
     private fun turnWatch() {
         val gen = ++watchGen
         val origin = serverOrigin
