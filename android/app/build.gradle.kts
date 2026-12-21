@@ -20,8 +20,8 @@ android {
         applicationId = "com.aurus.poker"
         minSdk = 26
         targetSdk = 37
-        versionCode = 6          // subir en cada APK nueva (y "apk.version" en config.json)
-        versionName = "6.0"
+        versionCode = 7          // subir en cada APK nueva (y "apk.version" en config.json)
+        versionName = "7.0"
     }
 
     signingConfigs {
