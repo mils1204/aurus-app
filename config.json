@@ -2,7 +2,7 @@
   "server": "https://aurus-poker-production.up.railway.app/poker/",
   "allow": ["aurus-poker-production.up.railway.app"],
   "apk": {
-    "version": 6,
+    "version": 7,
     "url": "https://github.com/mils1204/aurus-app/releases/latest/download/AurusPoker.apk",
     "note": ""
   },
